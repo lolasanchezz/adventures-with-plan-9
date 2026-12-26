@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -59,6 +60,8 @@ PLAN9(int, segflush, 33, uintptr_t, size_t);
 PLAN9(int, semacquire, 37, int *, int);
 PLAN9(int, semrelease, 38, int *, int);
 PLAN9(int, errstr, 41, char *, unsigned);
+PLAN9(int, stat, 42, const char *, void *, unsigned);
+PLAN9(int, fstat, 43, int, void *, unsigned);
 PLAN9(int, await, 47, char *, int);
 PLAN9(long, pread, 50, int, void *, long, long long);
 PLAN9(long, pwrite, 51, int, const void *, long, long long);
@@ -218,14 +221,16 @@ static uintptr_t find(uintptr_t from, size_t n) {
 	return a + n <= ARENAEND ? a : 0;
 }
 
-static void *getmem(size_t n) {		// zeroed
+static void *getmemnear(uintptr_t from, size_t n) {	// zeroed
 	n = (n + PAGE-1) & -PAGE;
 	lock(&memlock);
-	uintptr_t a = find(ARENA, n);
+	uintptr_t a = find(from, n);
 	if(a) take(a, a+n);
 	unlock(&memlock);
 	return (void *)a;
 }
+
+static void *getmem(size_t n) { return getmemnear(ARENA, n); }
 
 static void sync_code(uintptr_t a, size_t n) {
 	uintptr_t e = a + n;
@@ -259,7 +264,7 @@ static void patch(uintptr_t a, size_t n) {
 		if(!pool || pool + 8 > end || away > 120<<20 || away < -(120<<20) || !common) {
 			if(!pool || pool + 8 > end || away > 120<<20 || away < -(120<<20)) {
 				if(first) sync_code((uintptr_t)first, (char *)pool - (char *)first);
-				pool = getmem(16384);
+				pool = getmemnear(a, 16384);	// a jump reaches 128 MB
 				if(!pool) panic("no room for trampolines");
 				end = pool + 16384/4;
 				first = 0;
@@ -766,7 +771,7 @@ static long readswap(struct sysinfo *s) {
 	return 0;
 }
 
-static long call(Frame *f, long n, long a, long b, long c, long d, long e, long g) {
+static long call1(Frame *f, long n, long a, long b, long c, long d, long e, long g) {
 	long r;
 	if(files(n, a, b, c, d, e, g, &r)) return r;
 	switch(n) {
@@ -776,7 +781,7 @@ static long call(Frame *f, long n, long a, long b, long c, long d, long e, long 
 		return do_munmap(a, b);
 	case SYS_mremap: return do_mremap(a, b, c, d);
 	case SYS_mprotect: case SYS_msync: case SYS_mlock: case SYS_munlock: return 0;
-	case SYS_madvise: if(c == MADV_DONTNEED && (uintptr_t)a >= ARENA && (uintptr_t)a + b <= ARENAEND) freepages(a, b); return 0;
+	case SYS_madvise: if((c == MADV_DONTNEED || c == MADV_FREE) && (uintptr_t)a >= ARENA && (uintptr_t)a + b <= ARENAEND) freepages(a, b); return 0;
 	case SYS_brk: return 0;
 
 	case SYS_futex: return do_futex((int *)a, b, c, (void *)d, (int *)e, g);
@@ -861,6 +866,61 @@ static long call(Frame *f, long n, long a, long b, long c, long d, long e, long 
 	}
 	}
 	return __p9_syscall(n, a, b, c, d, e, g);
+}
+
+// Calls that take a path: try it as it is, and only look for symbolic links when it doesn't lead to a plain file.
+static long call(Frame *f, long n, long a, long b, long c, long d, long e, long g) {
+	char p[PATH], q[PATH];
+	long r;
+	int follow = 1;
+	switch(n) {
+	case SYS_openat:
+		if(c & (O_TRUNC|O_CREAT|O_WRONLY|O_RDWR) && !(c & O_EXCL) && readlink9((char *)b, p) >= 0) {	// don't write on the link itself
+			if((r = expand(a, (char *)b, 1, p)) < 0) return r;
+			if(r) b = (long)p;
+		}
+		r = call1(f, n, a, b, c, d, e, g);
+		if(r >= 0) {
+			unsigned char s[PATH];
+			if(p9_fstat(r, s, sizeof s) < 49 || !(s[8] & 0x40) || (int)expand(a, (char *)b, 1, p) <= 0) return r;
+			closefd(r);
+			return c & O_NOFOLLOW ? -ELOOP : call1(f, n, a, (long)p, c, d, e, g);
+		}
+		follow = !(c & O_NOFOLLOW);
+		break;
+	case SYS_newfstatat: case SYS_statx:
+		r = call1(f, n, a, b, c, d, e, g);
+		follow = !((n == SYS_statx ? c : d) & AT_SYMLINK_NOFOLLOW);
+		if(!r && follow && S_ISLNK(n == SYS_statx ? ((struct statx *)e)->stx_mode : ((struct stat *)c)->st_mode)) r = -ENOENT;
+		break;
+	case SYS_faccessat: case SYS_faccessat2:
+		r = call1(f, n, a, b, c, d, e, g);
+		if(!r && readlink9((char *)b, p) >= 0) r = -ENOENT;	// is what it points to there?
+		break;
+	case SYS_unlinkat: case SYS_mkdirat: case SYS_readlinkat: follow = 0;	// fall through
+	 case SYS_fchmodat: case SYS_utimensat: case SYS_inotify_add_watch:
+		r = call1(f, n, a, b, c, d, e, g);
+		break;
+	case SYS_chdir: case SYS_execve: case SYS_truncate: case SYS_statfs:
+		if(n == SYS_execve && readlink9((char *)a, p) >= 0) r = -ENOENT;
+		else r = call1(f, n, a, b, c, d, e, g);
+		if((r != -ENOENT && r != -ENOTDIR) || (int)expand(AT_FDCWD, (char *)a, 1, p) <= 0) return r;
+		return call1(f, n, (long)p, b, c, d, e, g);
+	case SYS_renameat: case SYS_renameat2: case SYS_linkat:
+		r = call1(f, n, a, b, c, d, e, g);
+		if(r != -ENOENT && r != -ENOTDIR) return r;
+		if((int)(expand(a, (char *)b, 0, p) | expand(c, (char *)d, 0, q)) <= 0) return r;
+		return call1(f, n, AT_FDCWD, (long)p, AT_FDCWD, (long)q, e, g);
+	case SYS_symlinkat:
+		r = call1(f, n, a, b, c, d, e, g);
+		if(r != -ENOENT && r != -ENOTDIR) return r;
+		return (int)expand(b, (char *)c, 0, p) <= 0 ? r : call1(f, n, a, AT_FDCWD, (long)p, d, e, g);
+	default: return call1(f, n, a, b, c, d, e, g);
+	}
+	if(r != -ENOENT && r != -ENOTDIR) return r;
+	const char *s = (char *)b;
+	int k = s && *s ? expand(n == SYS_inotify_add_watch ? AT_FDCWD : a, s, follow, p) : 0;
+	return k < 0 ? k : k ? call1(f, n, n == SYS_inotify_add_watch ? a : AT_FDCWD, (long)p, c, d, e, g) : r;
 }
 
 hidden void handle(Frame *f) {
@@ -973,9 +1033,11 @@ int main(int argc, char **argv, char **envp) {
 	#define PUSH(s) (top -= strlen(s)+1, strcpy(top, s))
 	char *platform = PUSH("aarch64"), *execfn = PUSH(exe);
 	char **av = malloc(argc*sizeof *av), **ev = malloc((nenv+1)*sizeof *ev);
-	for(int i = 0; i < argc; i++) av[i] = PUSH(i == 0 && argv0 ? argv0 : argv[i]);
+	// Setting a process's title writes over its arguments, so they must be in order in memory, then the environment.
 	int ne = 0;
-	for(int i = 0; i < nenv; i++) if(strncmp(envp[i], "LINUXTRACE=", 11)) ev[ne++] = PUSH(envp[i]);
+	for(int i = 0; i < nenv; i++) if(strncmp(envp[i], "LINUXTRACE=", 11)) ev[ne++] = envp[i];
+	for(int i = ne; i-- > 0; ) ev[i] = PUSH(ev[i]);
+	for(int i = argc; i-- > 0; ) av[i] = PUSH(i == 0 && argv0 ? argv0 : argv[i]);
 	size_t aux[][2] = {
 		{AT_PHDR, prog.phdr}, {AT_PHENT, sizeof(Elf64_Phdr)}, {AT_PHNUM, prog.phnum}, {AT_PAGESZ, PAGE},
 		{AT_BASE, prog.interp[0] ? ld.base : 0}, {AT_ENTRY, prog.entry}, {AT_UID, 0}, {AT_EUID, 0}, {AT_GID, 0}, {AT_EGID, 0},

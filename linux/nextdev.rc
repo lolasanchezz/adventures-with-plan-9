@@ -1,0 +1,4 @@
+#!/bin/rc
+# nextdev	run "next dev" on port 3001; edit the files in $home/nextdev
+cd $home/nextdev
+NEXT_TELEMETRY_DISABLED=1 $home/bin/rc/linux /usr/bin/node node_modules/next/dist/bin/next dev -p 3001

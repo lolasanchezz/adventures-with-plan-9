@@ -46,6 +46,7 @@ static void p9_nsec(long long *t) { *t = p9_nsec1(); }
 
 enum { P9_TRUNC = 16, P9_CEXEC = 32, P9_EXCL = 0x1000, PAGE = 4096, PATH = 1024, NFD = 256 };
 #define DMDIR 0x80000000u
+#define DMAPPEND 0x40000000u
 #define MAXMEM (sizeof(long) == 4 ? 0xd0000000ul : (size_t)(6ull<<30))	// room for the heap
 
 #ifdef __i386__
@@ -160,6 +161,14 @@ static int isdir(const char *path) {
 	return n < DMIN ? -1 : (d[DQTYPE] & 0x80) != 0;
 }
 
+// ../linux keeps symbolic links as append-only files with this at the start.
+static int islink(const char *path) {
+	char b[10];
+	int fd = p9_open(path, 0), n = fd < 0 ? 0 : p9_pread(fd, b, sizeof b, 0);
+	if(fd >= 0) p9_close(fd);
+	return n == sizeof b && !memcmp(b, "!<symlink>", sizeof b);
+}
+
 static long do_statx(int fd, const char *path, int flags, struct statx *st) {
 	unsigned char d[PATH];
 	char buf[PATH], cons[PATH];
@@ -178,6 +187,7 @@ static long do_statx(int fd, const char *path, int flags, struct statx *st) {
 	st->stx_blksize = 8192;
 	st->stx_nlink = 1;
 	st->stx_mode = (mode & 0777) | (mode & DMDIR ? S_IFDIR : S_IFREG);
+	if(mode & DMAPPEND && *path && islink(path)) st->stx_mode = 0777 | S_IFLNK;
 	if(!*path && p9_fd2path(fd, cons, sizeof cons) >= 0) {
 		if(!strncmp(cons, "#|", 2)) st->stx_mode = 0600 | S_IFIFO;
 		else if(!strcmp(cons, "/dev/cons") || !strcmp(cons, "/dev/null")) st->stx_mode = 0666 | S_IFCHR;
@@ -276,7 +286,7 @@ static long do_getdents(int fd, char *out, size_t max) {
 		unsigned len = u16(p+DNAME);
 		d->d_ino = u64(p+DPATH);
 		if(!d->d_ino) d->d_ino = 1;
-		d->d_type = p[DQTYPE] & 0x80 ? DT_DIR : DT_REG;
+		d->d_type = p[DQTYPE] & 0x80 ? DT_DIR : p[DQTYPE] & 0x40 ? DT_UNKNOWN : DT_REG;	// maybe a link
 		memcpy(d->d_name, p+DNAME+2, len);
 		d->d_name[len] = 0;
 		d->d_reclen = (offsetof(struct dirent, d_name) + len + 1 + 7) & -8;

@@ -9,9 +9,11 @@ with Plan 9 system calls.
 - `linux.c`: loading, memory, threads, waiting, signals, starting programs
 - `files.h`: polling, pipes, background reads and writes
 - `net.h`: sockets, on top of `/net`
+- `watch.h`: telling programs about changed files (inotify), by comparing folders a few times a second
+- `links.h`: symbolic links, kept as specially marked files
 - `../port/syscall.c`: files, shared with the C++ library
 - `linux.rc`: the command itself. Linux files live in `$home/linux` and are overlaid on `/lib`, `/usr` and `/bin`.
-- `nextdemo.rc`: serves the Next.js demo
+- `nextdemo.rc`, `nextdev.rc`: serve the Next.js demo, built and in development mode
 
 Build with `./p9c++ -arm -O2 -g -o linux/linux linux/linux.c`, and install as `$home/linux/loader`.
 `LINUXTRACE=1` shows failed system calls and `LINUXTRACE=2` all of them.
@@ -23,8 +25,10 @@ and 15 (UCT) move from `SCTLRCLR` to `SCTLRSET`. The original is next to it as `
 
 ## Not there yet
 
-- Watching files for changes (inotify), which `next dev` relies on
-- Symbolic and hard links, which `npm install` uses. Plan 9 has neither.
+- Hard links are copies, and file locks always succeed
+- Symbolic links mean something only to Linux programs; Plan 9's own see a small file
+- Folders with more than 4096 entries are only partly watched
+- `npm install` hasn't been tried
 - Programs that load at a fixed address, unix sockets, writing to files through mmap
 - Memory marked off limits is still readable, so WebAssembly has to check its own bounds (`linux.rc` asks Node to)
 - Renaming a folder into another folder

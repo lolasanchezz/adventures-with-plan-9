@@ -1,7 +1,7 @@
 // Descriptors that Plan 9 has no direct match for: ones that can be polled, event counters, pipes, sockets.
 // Each Linux descriptor has a Plan 9 one with the same number, even if only as a placeholder.
 
-enum { STREAM = 1, EVENT, EPOLL, LISTEN, DATAGRAM, NETLINK };
+enum { STREAM = 1, EVENT, EPOLL, LISTEN, DATAGRAM, NETLINK, INOTIFY };
 
 typedef struct Watch { struct Watch *next; int fd; struct Obj *o; unsigned events; uint64_t data; unsigned seen; } Watch;
 
@@ -21,6 +21,7 @@ typedef struct Obj {
 	int semaphore;
 	Watch *watches;		// EPOLL
 	struct Net *net;	// if it is a socket
+	struct Notify *notify;	// INOTIFY
 } Obj;
 
 typedef struct { Obj *o; int nonblock, cloexec; } Fd;
@@ -83,9 +84,16 @@ static Obj *object(int fd) {
 	return fds[fd].o;
 }
 
+#include "watch.h"
+#include "links.h"
+
 static void freeobj(Obj *o) {
 	for(Watch *w = o->watches, *n; w; w = n) { n = w->next; do_munmap((uintptr_t)w, sizeof *w); }
 	if(o->net) closenet(o->net);
+	if(o->notify) {
+		for(Watched *w = o->notify->list, *n; w; w = n) { n = w->next; forgetlook(w); do_munmap((uintptr_t)w, sizeof *w); }
+		do_munmap((uintptr_t)o->notify, sizeof *o->notify);
+	}
 	if(o->ring) do_munmap((uintptr_t)o->ring, RING);
 	if(o->out) do_munmap((uintptr_t)o->out, RING);
 	do_munmap((uintptr_t)o, sizeof *o);
@@ -186,6 +194,7 @@ static unsigned ready(int fd, Obj *o, unsigned want) {
 	unsigned got = 0;
 	if(!o) return want & (POLLIN|POLLOUT);
 	switch(o->type) {
+	case INOTIFY: got = o->w != o->r ? POLLIN : 0; break;
 	case EVENT: got = (o->count ? POLLIN : 0) | POLLOUT; break;
 	case LISTEN: got = netready(o); break;
 	case DATAGRAM:
@@ -275,6 +284,9 @@ static long readobj(int fd, Obj *o, char *buf, size_t n) {
 			if(v) { if(o->semaphore) v = 1; o->count -= v; }
 			unlock(&o->lock);
 			if(v) { *(uint64_t *)buf = v; return 8; }
+		} else if(o->type == INOTIFY) {
+			long r = readevents(o, buf, n);
+			if(r) return r;
 		} else if(o->type == STREAM) {
 			if(!fds[fd].nonblock && !o->ring) { long r = p9_pread(fd, buf, n, -1); return r < 0 ? fail() : r; }
 			startreader(fd, o);
@@ -443,20 +455,24 @@ static int netready(Obj *o) {
 	return s->state == CONNECTED ? POLLIN : s->state == FAILED ? POLLOUT|POLLERR|POLLHUP : s->state == CONNECTING ? 0 : POLLOUT|POLLHUP;
 }
 
-// Linux programs find /etc in their own folder.
+// Linux programs find /etc, and two files of /proc, in their own folder.
 static char root[PATH];
 static const char *inroot(const char *p, char *buf) {
-	if(strncmp(p, "/etc/", 5) || !root[0]) return p;
+	if(!root[0] || (strncmp(p, "/etc/", 5) && strcmp(p, "/proc/stat") && strcmp(p, "/proc/cpuinfo"))) return p;
 	snprintf(buf, PATH, "%s%s", root, p);
 	return buf;
 }
 
 // Plan 9 renames only within a folder, so moving a file elsewhere means copying it.
-static long movefile(long od, const char *old, long nd, const char *new) {
+static long copyfile(long od, const char *old, long nd, const char *new, int move) {
 	struct stat st;
-	char *b;
+	char *b, t[PATH];
 	long r = __p9_syscall(SYS_newfstatat, od, (long)old, (long)&st, 0, 0, 0), n;
 	if(r < 0) return r;
+	if(S_ISLNK(st.st_mode) && expand(od, old, 0, t) >= 0 && readlink9(t, t) >= 0) {
+		if((r = makelink(t, nd, new)) >= 0 && move) __p9_syscall(SYS_unlinkat, od, (long)old, 0, 0, 0, 0);
+		return r;
+	}
 	if(!S_ISREG(st.st_mode)) return -EXDEV;
 	long in = __p9_syscall(SYS_openat, od, (long)old, O_RDONLY, 0, 0, 0);
 	if(in < 0) return in;
@@ -466,8 +482,26 @@ static long movefile(long od, const char *old, long nd, const char *new) {
 	while(!r && (n = p9_pread(in, b, RING, -1)) != 0) if(n < 0 || p9_pwrite(out, b, n, -1) != n) r = -EIO;
 	if(b) do_munmap((uintptr_t)b, RING);
 	p9_close(in); p9_close(out);
-	__p9_syscall(SYS_unlinkat, r ? nd : od, (long)(r ? new : old), 0, 0, 0, 0);
+	if(r || move) __p9_syscall(SYS_unlinkat, r ? nd : od, (long)(r ? new : old), 0, 0, 0, 0);
 	return r;
+}
+
+// How much memory is in use, the way Linux tells it.
+static long procfile(const char *name) {
+	char b[512], *q = b;
+	int p[2];
+	snprintf(b, sizeof b, "/proc/%d/status", mainpid);
+	int fd = p9_open(b, 0), n = fd < 0 ? 0 : p9_pread(fd, b, sizeof b - 1, 0);
+	if(fd >= 0) p9_close(fd);
+	b[n > 0 ? n : 0] = 0;
+	unsigned long kb = 0;	// name user state, six times, then memory
+	for(int i = 0; i < 10 && q; i++) { q += strspn(q, " "); if(i == 9) kb = strtoul(q, 0, 10); q = strchr(q, ' '); }
+	if(p9_pipe(p) < 0) return -EMFILE;
+	if(name[15]) n = snprintf(b, sizeof b, "%lu %lu 0 0 0 0 0\n", kb/4, kb/4);
+	else n = snprintf(b, sizeof b, "%d (node) R 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 %lu %lu 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", mainpid, kb*1024, kb/4);
+	p9_pwrite(p[1], b, n, -1);
+	p9_close(p[1]);
+	return opened(p[0], STREAM, 0, 1);
 }
 
 // Handles the calls about descriptors; returns 0 for the ones it leaves to others.
@@ -478,6 +512,7 @@ static int files(long n, long a, long b, long c, long d, long e, long g, long *r
 	switch(n) {
 	case SYS_openat: {
 		const char *p = inroot((char *)b, at);
+		if(!strcmp(p, "/proc/self/stat") || !strcmp(p, "/proc/self/statm")) { *r = procfile(p); return 1; }
 		if(!strcmp(p, "/proc/self/exe")) p = exe;
 		*r = __p9_syscall(n, a, (long)p, c & ~O_CLOEXEC, d, 0, 0);
 		if(*r >= 0) *r = opened(*r, 0, !!(c & O_NONBLOCK), !!(c & O_CLOEXEC));
@@ -488,9 +523,15 @@ static int files(long n, long a, long b, long c, long d, long e, long g, long *r
 		*r = __p9_syscall(n, a, (long)at, c, d, 0, 0);
 		return 1;
 	case SYS_renameat: case SYS_renameat2:
-		if((*r = __p9_syscall(SYS_renameat2, a, b, c, d, 0, 0)) == -EXDEV) *r = movefile(a, (char *)b, c, (char *)d);
+		if((*r = __p9_syscall(SYS_renameat2, a, b, c, d, 0, 0)) == -EXDEV) *r = copyfile(a, (char *)b, c, (char *)d, 1);
 		return 1;
-	case SYS_symlinkat: case SYS_linkat: *r = -EPERM; return 1;	// Plan 9 has neither
+	case SYS_symlinkat: *r = makelink((char *)a, b, (char *)c); return 1;
+	case SYS_linkat: {	// a copy: the closest thing
+		struct stat st;
+		*r = !__p9_syscall(SYS_newfstatat, c, d, (long)&st, 0, 0, 0) ? -EEXIST : copyfile(a, (char *)b, c, (char *)d, 0);
+		return 1;
+	}
+	case SYS_flock: *r = 0; return 1;
 	case SYS_close: *r = closefd(a); return 1;
 	case SYS_read: if(!(o = object(a))) return 0; *r = readobj(a, o, (char *)b, c); return 1;
 	case SYS_write: if(!(o = object(a))) return 0; *r = writeobj(a, o, (char *)b, c); return 1;
@@ -531,6 +572,12 @@ static int files(long n, long a, long b, long c, long d, long e, long g, long *r
 		*r = opened(placeholder(), EVENT, !!(b & O_NONBLOCK), !!(b & O_CLOEXEC));
 		if(*r >= 0) { fds[*r].o->count = (unsigned)a; fds[*r].o->semaphore = b & 1; }
 		return 1;
+	case SYS_inotify_init1:
+		*r = opened(placeholder(), INOTIFY, !!(a & O_NONBLOCK), !!(a & O_CLOEXEC));
+		if(*r >= 0) { o = fds[*r].o; o->ring = getmem(RING); o->notify = getmem(sizeof *o->notify); }
+		return 1;
+	case SYS_inotify_add_watch: o = object(a); *r = o && o->notify ? addwatch(o, (char *)b, c) : -EINVAL; return 1;
+	case SYS_inotify_rm_watch: o = object(a); *r = o && o->notify ? removewatch(o, b) : -EINVAL; return 1;
 	case SYS_epoll_create1: *r = opened(placeholder(), EPOLL, 0, !!(a & O_CLOEXEC)); return 1;
 	case SYS_epoll_ctl: *r = epoll_ctl_(a, b, c, (void *)d); return 1;
 	case SYS_epoll_pwait: *r = epoll_wait_(a, (void *)b, c, d); return 1;
@@ -544,7 +591,11 @@ static int files(long n, long a, long b, long c, long d, long e, long g, long *r
 		char buf[PATH];
 		if(!strcmp(p, "/proc/self/exe")) strcpy(buf, exe);
 		else if(!strncmp(p, "/proc/self/fd/", 14)) { if(p9_fd2path(atoi(p+14), buf, sizeof buf) < 0) { *r = -ENOENT; return 1; } }
-		else return 0;
+		else {
+			int links = expand(a, p, 0, buf);
+			if(links < 0) { *r = links; return 1; }
+			if(readlink9(buf, buf) < 0) return 0;
+		}
 		*r = strlen(buf) < (size_t)d ? strlen(buf) : (size_t)d;
 		memcpy((void *)c, buf, *r);
 		return 1;

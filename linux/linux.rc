@@ -16,4 +16,11 @@ mkdir -p $LINUXROOT/etc
 ndb/ipquery sys $sysname dns >[2]/dev/null | sed 's/dns=/nameserver /g' > $LINUXROOT/etc/resolv.conf
 if(! test -s $LINUXROOT/etc/resolv.conf) sed -n 's/.*dns=([^ ]*).*/nameserver \1/p' /net/ndb > $LINUXROOT/etc/resolv.conf
 if(! test -f $LINUXROOT/etc/hosts) echo '127.0.0.1 localhost' > $LINUXROOT/etc/hosts
+# how Linux programs count processors
+if(! test -f $LINUXROOT/proc/cpuinfo){
+	mkdir -p $LINUXROOT/proc
+	{ echo cpu 0 0 0 0 0 0 0 0 0 0; for(i in `{seq 0 `{awk 'END{print NR-1}' /dev/sysstat}}) echo cpu$i 0 0 0 0 0 0 0 0 0 0 } > $LINUXROOT/proc/stat
+	for(i in `{seq 0 `{awk 'END{print NR-1}' /dev/sysstat}}) echo processor : $i > /env/line$i
+	cat /env/line* > $LINUXROOT/proc/cpuinfo
+}
 exec $LINUXLOADER $*
