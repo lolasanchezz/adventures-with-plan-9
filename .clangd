@@ -1,0 +1,5 @@
+# these need headers and flags that only build.py and p9c++ set up
+If:
+  PathMatch: (port|linux)/.*
+Diagnostics:
+  Suppress: "*"

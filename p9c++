@@ -1,26 +1,42 @@
 #!/bin/bash
-# p9c++ [-o out] file.cc ...	compile C++ on this Mac into a Plan 9 (386) program
+# p9c++ [-arm] [-g] [-o out] [clang flags] file.cc|file.c ...	compile on this Mac into a Plan 9 program
 # p9c++ -r file.cc ... [-- args]	... then copy it to the VM and run it there
 set -e
-dir=$(cd "$(dirname "$0")" && pwd); vm=${P9VM:-192.168.64.2}; p9=${PLAN9:-/usr/local/plan9}/bin/9p
-out=; run=; src=()
+dir=$(cd "$(dirname "$0")" && pwd); p9=${PLAN9:-/usr/local/plan9}/bin/9p
+arch=386; out=; run=; g=; src=(); flags=()
 while [ $# -gt 0 ]; do case "$1" in
-	-o) out=$2; shift 2;; -r) run=1; shift;; --) shift; break;; -*) echo "p9c++: unknown option $1" >&2; exit 1;; *) src+=("$1"); shift;; esac; done
+	-arm) arch=arm64; shift;; -o) out=$2; shift 2;; -r) run=1; shift;; -g) g=-g; shift;; --) shift; break;; -*) flags+=("$1"); shift;; *) src+=("$1"); shift;; esac; done
 [ ${#src[@]} -gt 0 ] || { sed -n 2,3p "$0" >&2; exit 1; }
 [ -n "$out" ] || out=$(basename "${src[0]%.*}")
+if [ $arch = arm64 ]; then vm=${P9VM:-192.168.64.3}; cpu="--target=aarch64-unknown-linux-musl -mno-outline-atomics"
+else vm=${P9VM:-192.168.64.2}; cpu="--target=i386-unknown-linux-musl -march=pentium4"; fi
+sys=$dir/sysroot/$arch; inc=$sys/include
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+common=(-O2 -Wall -fno-pic -fno-stack-protector -ffunction-sections -fdata-sections)
+if grep -q '"plan9.h"' "${src[@]}"; then	# the tiny runtime, without the standard library
+	[ $arch = 386 ] || { echo 'p9c++: plan9.h programs are 386 only' >&2; exit 1; }
+	src=("$dir/runtime.cc" "${src[@]}"); libs=()
+	common+=(--target=i386-unknown-none-elf -march=i686 -ffreestanding -nostdinc++ -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-asynchronous-unwind-tables -I"$dir")
+	cxx=()
+else
+	[ -f "$sys/lib/libc++.a" ] || { echo "p9c++: run $dir/build.py $arch first" >&2; exit 1; }
+	libs=("$sys/lib/libc++.a" "$sys/lib/libc.a")
+	common+=($cpu -femulated-tls -D__plan9__ -nostdinc)
+	cxx=(-isystem "$inc/c++/v1"); c=(-isystem "$inc" -isystem "$(clang -print-resource-dir)/include")
+fi
 objs=()
-for f in "$dir/runtime.cc" "${src[@]}"; do
+for f in "${src[@]}"; do
 	o=$tmp/${#objs[@]}.o
-	clang++ --target=i386-unknown-none-elf -march=i686 -std=c++20 -O2 -Wall -ffreestanding -nostdinc++ \
-		-fno-exceptions -fno-rtti -fno-pic -fno-stack-protector -fno-threadsafe-statics \
-		-fno-asynchronous-unwind-tables -I"$dir" -c "$f" -o "$o"
+	case "$f" in
+	*.c) clang "${common[@]}" "${c[@]}" "${flags[@]}" -c "$f" -o "$o";;
+	*) clang++ -std=c++20 "${common[@]}" "${cxx[@]}" "${c[@]}" "${flags[@]}" -c "$f" -o "$o";;
+	esac
 	objs+=("$o")
 done
-python3 "$dir/p9ld.py" "$out" "${objs[@]}"
+python3 "$dir/p9ld.py" $g "$out" "${objs[@]}" "${libs[@]}"
 [ -n "$run" ] || exit 0
 name=$(basename "$out"); q=
 for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/''/g")'"; done
 printf 'rm -f /tmp/%s; touch /tmp/%s; chmod +x /tmp/%s\nexit\n' "$name" "$name" "$name" | nc -w 8 $vm 1777
 "$p9" -a "tcp!$vm!564" write "/tmp/$name" < "$out"
-printf '/tmp/%s%s\necho status: $status\nexit\n' "$name" "$q" | nc -w 20 $vm 1777
+printf '/tmp/%s%s >[2=1]\necho status: $status\nexit\n' "$name" "$q" | nc -w 20 $vm 1777

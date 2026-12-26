@@ -1,0 +1,19 @@
+#!/bin/rc
+# linux program [arguments]	run an arm64 Linux program; its files come from $home/linux
+rfork en
+LINUXROOT=$home/linux
+LINUXLOADER=$LINUXROOT/loader
+# Memory that should be off limits isn't, here, so WebAssembly has to check its own bounds.
+if(~ $#NODE_OPTIONS 0) NODE_OPTIONS=--disable-wasm-trap-handler
+if(~ $#PATH 0) PATH=/usr/bin:/bin
+for(d in lib usr bin) bind -a $LINUXROOT/$d /$d
+# programs expect to reach their own machine as 127.0.0.1
+if(! grep -s '^127\.' /net/iproute){
+	ip/ipconfig -P loopback /dev/null 127.0.0.1 255.0.0.0 >[2]/dev/null
+	ip/ipconfig -P loopback /dev/null ::1 /128 >[2]/dev/null
+}
+mkdir -p $LINUXROOT/etc
+ndb/ipquery sys $sysname dns >[2]/dev/null | sed 's/dns=/nameserver /g' > $LINUXROOT/etc/resolv.conf
+if(! test -s $LINUXROOT/etc/resolv.conf) sed -n 's/.*dns=([^ ]*).*/nameserver \1/p' /net/ndb > $LINUXROOT/etc/resolv.conf
+if(! test -f $LINUXROOT/etc/hosts) echo '127.0.0.1 localhost' > $LINUXROOT/etc/hosts
+exec $LINUXLOADER $*

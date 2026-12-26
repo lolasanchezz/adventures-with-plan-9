@@ -1,0 +1,4 @@
+#!/bin/rc
+# nextdemo	serve the Next.js demo on port 3000
+cd $home/nextdemo
+PORT=3000 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 $home/bin/rc/linux /usr/bin/node server.js

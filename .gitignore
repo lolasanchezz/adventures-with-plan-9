@@ -1,4 +1,10 @@
-# compiled Plan 9 programs
+# things build.py and p9c++ make, and the downloaded sources
+/third_party
+/build
+/sysroot
+__pycache__
 /hello
+/demo
 *.o
 .DS_Store
+/linux/linux
