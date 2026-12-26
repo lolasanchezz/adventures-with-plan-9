@@ -1,0 +1,4 @@
+# compiled Plan 9 programs
+/hello
+*.o
+.DS_Store

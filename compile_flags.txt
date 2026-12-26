@@ -1,0 +1,9 @@
+--target=i386-unknown-none-elf
+-march=i686
+-xc++
+-std=c++20
+-ffreestanding
+-nostdinc++
+-fno-exceptions
+-fno-rtti
+-fno-threadsafe-statics

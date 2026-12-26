@@ -1,0 +1,26 @@
+#!/bin/bash
+# p9c++ [-o out] file.cc ...	compile C++ on this Mac into a Plan 9 (386) program
+# p9c++ -r file.cc ... [-- args]	... then copy it to the VM and run it there
+set -e
+dir=$(cd "$(dirname "$0")" && pwd); vm=${P9VM:-192.168.64.2}; p9=${PLAN9:-/usr/local/plan9}/bin/9p
+out=; run=; src=()
+while [ $# -gt 0 ]; do case "$1" in
+	-o) out=$2; shift 2;; -r) run=1; shift;; --) shift; break;; -*) echo "p9c++: unknown option $1" >&2; exit 1;; *) src+=("$1"); shift;; esac; done
+[ ${#src[@]} -gt 0 ] || { sed -n 2,3p "$0" >&2; exit 1; }
+[ -n "$out" ] || out=$(basename "${src[0]%.*}")
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+objs=()
+for f in "$dir/runtime.cc" "${src[@]}"; do
+	o=$tmp/${#objs[@]}.o
+	clang++ --target=i386-unknown-none-elf -march=i686 -std=c++20 -O2 -Wall -ffreestanding -nostdinc++ \
+		-fno-exceptions -fno-rtti -fno-pic -fno-stack-protector -fno-threadsafe-statics \
+		-fno-asynchronous-unwind-tables -I"$dir" -c "$f" -o "$o"
+	objs+=("$o")
+done
+python3 "$dir/p9ld.py" "$out" "${objs[@]}"
+[ -n "$run" ] || exit 0
+name=$(basename "$out"); q=
+for a in "$@"; do q="$q '$(printf %s "$a" | sed "s/'/''/g")'"; done
+printf 'rm -f /tmp/%s; touch /tmp/%s; chmod +x /tmp/%s\nexit\n' "$name" "$name" "$name" | nc -w 8 $vm 1777
+"$p9" -a "tcp!$vm!564" write "/tmp/$name" < "$out"
+printf '/tmp/%s%s\necho status: $status\nexit\n' "$name" "$q" | nc -w 20 $vm 1777
