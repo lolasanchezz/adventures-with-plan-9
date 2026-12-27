@@ -5,6 +5,9 @@ LINUXROOT=$home/linux
 LINUXLOADER=$LINUXROOT/loader
 # Memory that should be off limits isn't, here, so WebAssembly has to check its own bounds.
 if(~ $#NODE_OPTIONS 0) NODE_OPTIONS=--disable-wasm-trap-handler
+# vt tells its size in LINES and COLS
+if(! ~ $#COLS 0) COLUMNS=$COLS
+if(~ $#TERM 0) TERM=xterm-256color
 if(~ $#PATH 0) PATH=/usr/bin:/bin
 for(d in lib usr bin) bind -a $LINUXROOT/$d /$d
 # programs expect to reach their own machine as 127.0.0.1

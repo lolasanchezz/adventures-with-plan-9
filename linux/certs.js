@@ -1,0 +1,2 @@
+// Saves Node's own list of trusted certificates where Linux programs look for it.
+const t=require('tls'),fs=require('fs');const c=t.rootCertificates;console.log(c.length,'certificates');if(c.length>50){fs.mkdirSync('/usr/glenda/linux/etc/ssl',{recursive:true});fs.writeFileSync('/usr/glenda/linux/etc/ssl/cert.pem',c.join('\n')+'\n')}

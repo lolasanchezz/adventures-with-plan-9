@@ -22,6 +22,7 @@ typedef struct Obj {
 	Watch *watches;		// EPOLL
 	struct Net *net;	// if it is a socket
 	struct Notify *notify;	// INOTIFY
+	int cons;		// it is the console
 } Obj;
 
 typedef struct { Obj *o; int nonblock, cloexec; } Fd;
@@ -36,6 +37,8 @@ static Obj *newobj(int type) {
 
 static int placeholder(void) { return p9_open("/dev/null", 2); }
 
+static int enterisreturn(void);
+
 static void fillring(void *v) {
 	Obj *o = v;
 	for(;;) {
@@ -45,6 +48,7 @@ static void fillring(void *v) {
 		if(room > RING - at) room = RING - at;
 		long n = p9_pread(o->fd, o->ring + at, room, -1);
 		if(n < 0 && fail() == -EINTR) continue;
+		if(o->cons && enterisreturn()) for(long i = 0; i < n; i++) if(o->ring[at+i] == '\n') o->ring[at+i] = '\r';
 		if(n > 0) __atomic_add_fetch(&o->w, n, __ATOMIC_SEQ_CST);
 		else o->eof = 1;
 		__atomic_add_fetch(&o->seq, 1, __ATOMIC_SEQ_CST);
@@ -80,7 +84,8 @@ static Obj *object(int fd) {
 	if(fd < 0 || fd >= NFD) return 0;
 	if(fds[fd].o || p9_fd2path(fd, p, sizeof p) < 0) return fds[fd].o;
 	size_t n = strlen(p);
-	if(!strncmp(p, "#|", 2) || !strncmp(p, "/net/", 5) || !strcmp(p, "/dev/null") || (n >= 5 && !strcmp(p+n-5, "/cons"))) fds[fd].o = newobj(STREAM);
+	if(!strncmp(p, "#|", 2) || !strncmp(p, "/net/", 5) || !strcmp(p, "/dev/null")) fds[fd].o = newobj(STREAM);
+	else if(n >= 5 && !strcmp(p+n-5, "/cons")) { Obj *o = newobj(STREAM); o->cons = 1; fds[fd].o = o; }
 	return fds[fd].o;
 }
 
@@ -486,6 +491,43 @@ static long copyfile(long od, const char *old, long nd, const char *new, int mov
 	return r;
 }
 
+// The console as a terminal. Plan 9 only knows line-by-line and key-by-key ("raw"), and is raw while consctl is open.
+static struct { unsigned i, o, c, l; unsigned char line, cc[19]; } term = {
+	ICRNL|IXON, OPOST|ONLCR, B38400|CS8|CREAD, ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN, 0,
+	{3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22} };
+static int consctl = -1;
+
+// Plan 9 turns the return key into a newline; programs reading key by key want to see the key itself.
+static int enterisreturn(void) { return consctl >= 0 && !(term.i & ICRNL); }
+
+static long terminal(int fd, unsigned what, void *p) {
+	struct winsize w;
+	long r = __p9_syscall(SYS_ioctl, fd, TIOCGWINSZ, (long)&w, 0, 0, 0);
+	if(r < 0) return r;	// not the console
+	switch(what) {
+	case TCGETS: memcpy(p, &term, 36); return 0;
+	case TCSETS: case TCSETSW: case TCSETSF:
+		memcpy(&term, p, 36);
+		if(!(term.l & ICANON) && consctl < 0) {
+			if((consctl = p9_open("/dev/consctl", 1 | 32)) < 0) return -EIO;
+			p9_pwrite(consctl, "rawon", 5, -1);
+		} else if(term.l & ICANON && consctl >= 0) {
+			p9_pwrite(consctl, "rawoff", 6, -1);
+			p9_close(consctl);
+			consctl = -1;
+		}
+		return 0;
+	case TIOCGWINSZ: {
+		const char *l = getenv("LINES"), *c = getenv("COLUMNS");
+		*(struct winsize *)p = (struct winsize){ .ws_row = l && atoi(l) > 0 ? atoi(l) : 24, .ws_col = c && atoi(c) > 0 ? atoi(c) : 80 };
+		return 0;
+	}
+	case TIOCGPGRP: *(int *)p = mainpid; return 0;
+	case TIOCSPGRP: case TIOCSWINSZ: case TCSBRK: case TCXONC: case TCFLSH: return 0;
+	}
+	return -ENOTTY;
+}
+
 // How much memory is in use, the way Linux tells it.
 static long procfile(const char *name) {
 	char b[512], *q = b;
@@ -558,7 +600,8 @@ static int files(long n, long a, long b, long c, long d, long e, long g, long *r
 	case SYS_ioctl:
 		if(b == FIONBIO && a >= 0 && a < NFD) { fds[a].nonblock = !!*(int *)c; *r = 0; return 1; }
 		if(b == FIOCLEX && a >= 0 && a < NFD) { fds[a].cloexec = 1; *r = 0; return 1; }
-		return 0;
+		*r = terminal(a, b, (void *)c);
+		return 1;
 	case SYS_pipe2: {
 		int p[2];
 		if(p9_pipe(p) < 0) { *r = -EMFILE; return 1; }

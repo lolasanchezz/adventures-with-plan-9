@@ -1,0 +1,80 @@
+### arm64/l.s
+--- arm64/l.s.orig
++++ arm64/l.s
+@@ -131,7 +131,6 @@
+ #define SCTLRCLR \
+ 	/* RES0 */	( 3<<30 \
+ 	/* RES0 */	| 1<<27 \
+-	/* UCI */	| 1<<26 \
+ 	/* EE */	| 1<<25 \
+ 	/* RES0 */	| 1<<21 \
+ 	/* E0E */	| 1<<24 \
+@@ -139,7 +138,6 @@
+ 	/* nTWE */	| 1<<18 \
+ 	/* RES0 */	| 1<<17 \
+ 	/* nTWI */	| 1<<16 \
+-	/* UCT */	| 1<<15 \
+ 	/* DZE */	| 1<<14 \
+ 	/* RES0 */	| 1<<13 \
+ 	/* RES0 */	| 1<<10 \
+@@ -151,7 +149,7 @@
+ 	/* RES1 */	( 3<<28 \
+ 	/* RES1 */	| 3<<22 \
+ 	/* RES1 */	| 1<<20 \
+-	/* RES1 */	| 1<<11 )
++	/* RES1 */	| 1<<11 | 1<<26 | 1<<15 )
+ #define SCTLRMMU \
+ 	/* I */		( 1<<12 \
+ 	/* C */		| 1<<2 \
+### arm64/main.c
+--- arm64/main.c.orig
++++ arm64/main.c
+@@ -188,6 +188,7 @@
+ 	pageinit();
+ 	procinit0();
+ 	initseg();
++	ramfbinit();
+ 	links();
+ 	chandevreset();
+ 	userinit();
+### arm64/qemu
+--- arm64/qemu.orig
++++ arm64/qemu
+@@ -15,6 +15,8 @@
+ 	ether	netif
+ 	bridge	log
+ 	ip	arp chandial ip ipv6 ipaux iproute netlog nullmedium pktmedium inferno
++	draw	screen swcursor
++	mouse	screen swcursor
+ 	uart
+ 	usb
+ 	rtc
+@@ -42,6 +44,7 @@
+ misc
+ 	gic
+ 	uartqemu
++	ramfb
+ 	sdvirtio10	pci sdscsi virtio10mem
+ port
+ 	int cpuserver = 0;
+@@ -49,4 +52,4 @@
+ 	boot
+ 	/$objtype/bin/paqfs
+ 	/$objtype/bin/auth/factotum
+-	$CONF.bootfs.paq	bootfs.paq
++	$CONF.bootfs.paq	bootfs.paq
+\ No newline at end of file
+### port/usbxhci.c
+--- port/usbxhci.c.orig
++++ port/usbxhci.c
+@@ -534,7 +534,8 @@
+ 				break;
+ 			pp = &ctlr->port[i-1];
+ 			pp->proto = x[0]>>16;
+-			memmove(pp->spec, &x[1], 4);
++			u = x[1];	/* one plain load: some hypervisors cannot emulate memmove's */
++			memmove(pp->spec, &u, 4);
+ 			if(memcmp(pp->spec, "USB ", 4) == 0 && pp->proto >= 0x0300)
+ 				hp->superspeed |= 1<<(i-1);
+ 			i++;
+extern void ramfbinit(void);

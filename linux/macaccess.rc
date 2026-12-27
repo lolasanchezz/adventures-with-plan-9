@@ -1,0 +1,6 @@
+#!/bin/rc
+# macaccess	bring up the network and let the Mac in, for files (564) and commands (1777)
+if(! test -e /net/ether0) bind -a '#l' /net
+if(! grep -s '192\.168\.64\.' /net/ipselftab) ip/ipconfig ether /net/ether0
+aux/listen1 -t tcp!*!564 $home/bin/rc/onlymac /bin/exportfs -r / >[2]/dev/null &
+aux/listen1 -t tcp!*!1777 $home/bin/rc/onlymac /bin/rc >[2]/dev/null &

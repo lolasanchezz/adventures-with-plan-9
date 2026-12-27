@@ -14,6 +14,10 @@ with Plan 9 system calls.
 - `../port/syscall.c`: files, shared with the C++ library
 - `linux.rc`: the command itself. Linux files live in `$home/linux` and are overlaid on `/lib`, `/usr` and `/bin`.
 - `nextdemo.rc`, `nextdev.rc`: serve the Next.js demo, built and in development mode
+- `claude.rc`: starts Claude Code 2.1.112, the last version that runs on Node
+- `console.py`: run on the Mac, to use the VM's serial console as a full terminal
+- `certs.js`: gives Linux programs a list of trusted certificates; run once with Node
+- `macaccess.rc`, `onlymac.rc`: the network, and file and command access for the host Mac only
 
 Build with `./p9c++ -arm -O2 -g -o linux/linux linux/linux.c`, and install as `$home/linux/loader`.
 `LINUXTRACE=1` shows failed system calls and `LINUXTRACE=2` all of them.

@@ -1,0 +1,6 @@
+#!/bin/rc
+# claude	Claude Code 2.1.112, the last version that runs on Node
+rfork e
+# a plain rio window can't draw it, so turn it into a terminal first
+if(test -f /dev/winid && ~ $#TERM 0) exec vt $home/bin/rc/claude $*
+DISABLE_AUTOUPDATER=1 exec $home/bin/rc/linux /usr/bin/node $home/claude-code/cli.js $*

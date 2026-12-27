@@ -1,0 +1,8 @@
+#!/bin/rc
+# onlymac command ...	run by aux/listen1: serve the Mac that hosts this VM, turn everyone else away
+from=`{cat $net/remote}
+switch($from){
+case 192.168.64.1!*
+	exec $*
+}
+exit refused
